@@ -1,13 +1,17 @@
-from groq import BadRequestError
 from langchain_groq import ChatGroq
 from langchain_core.messages import HumanMessage, ToolMessage, SystemMessage
+from groq import BadRequestError
 from app.core.config import settings
 from app.core.logging_config import logger
 from app.prompts.intent_parser_v1 import INTENT_PARSER_PROMPT_V1
 from app.schemas.intent import PatientIntent
 from app.tools.doctor_tools import search_doctors
 from app.tools.slot_tools import check_slots
-from app.tools.appointment_tools import make_book_appointment_tool
+from app.tools.appointment_tools import (
+    make_book_appointment_tool,
+    make_list_appointments_tool,
+    make_cancel_appointment_tool,
+)
 
 
 llm = None
@@ -23,7 +27,6 @@ if settings.groq_api_key:
 
 MAX_RETRIES = 2
 
-# Tools that don't need a user identity — bound once, reused for every request
 PUBLIC_TOOLS = [search_doctors, check_slots]
 
 SYSTEM_PROMPT = (
@@ -36,8 +39,19 @@ SYSTEM_PROMPT = (
     "is vague or you need to show options.\n"
     "- If the patient is only asking what's available (e.g. 'what slots does X have', "
     "'when is X free'), call check_slots, not book_appointment.\n"
-    "- If book_appointment is not available to you as a tool, the patient is not logged in — "
-    "tell them clearly they need to log in to book, and don't attempt any workaround.\n\n"
+    "- If the patient wants to cancel an appointment but does not give you a specific "
+    "appointment_id, call list_my_appointments. In your reply, you MUST include the exact "
+    "appointment_id value for each appointment (shown in brackets, e.g. '[abc123] Dr. X on date at time') "
+    "so the patient can copy it back to you. Never omit the appointment_id from this list. "
+    "Do NOT call cancel_appointment yet in this case — wait for the patient to specify an ID.\n"
+    "- If the patient's message already includes or clearly references a specific appointment_id "
+    "(e.g. they quote an ID you previously showed them), call cancel_appointment directly with that ID. "
+    "Never invent or guess an appointment_id — only use one that was explicitly given to you.\n"
+    "- If the patient asks about their own appointments (e.g. 'what appointments do I have'), "
+    "call list_my_appointments.\n"
+    "- If book_appointment, list_my_appointments, or cancel_appointment is not available to you "
+    "as a tool, the patient is not logged in — tell them clearly they need to log in, and don't "
+    "attempt any workaround.\n\n"
     "When listing available time slots, never list more than 5 individual times. "
     "Instead, summarize (e.g. 'morning and evening slots are open') or show a few "
     "examples and mention the total count. Keep replies concise and conversational, "
@@ -69,10 +83,6 @@ async def handle_chat_with_tools(patient_message: str, user_token: str | None = 
     """
     Stage 2 — lets the LLM decide whether to call a tool, executes it, and
     returns a natural-language reply grounded in the real result.
-
-    user_token, if provided, scopes a private book_appointment tool to this
-    specific authenticated user for this request only. The LLM never sees
-    the token itself.
     """
     if not llm:
         raise ValueError("GROQ API key is not configured. Set groq_api_key in the .env file before calling this endpoint.")
@@ -82,8 +92,13 @@ async def handle_chat_with_tools(patient_message: str, user_token: str | None = 
 
     if user_token:
         book_appointment = make_book_appointment_tool(user_token)
-        request_tools.append(book_appointment)
+        list_appointments = make_list_appointments_tool(user_token)
+        cancel_appointment = make_cancel_appointment_tool(user_token)
+
+        request_tools.extend([book_appointment, list_appointments, cancel_appointment])
         available_tools["book_appointment"] = book_appointment
+        available_tools["list_my_appointments"] = list_appointments
+        available_tools["cancel_appointment"] = cancel_appointment
 
     tool_llm = llm.bind_tools(request_tools)
 
@@ -95,8 +110,8 @@ async def handle_chat_with_tools(patient_message: str, user_token: str | None = 
     try:
         ai_response = await tool_llm.ainvoke(messages)
     except BadRequestError as e:
-        logger.warning(f"LLM attempted to call an unavailable tool (likely book_appointment without login): {str(e)}")
-        return "I'd love to help you book that, but you'll need to log in first. Please sign in and try again."
+        logger.warning(f"LLM attempted to call an unavailable tool (likely not logged in): {str(e)}")
+        return "I'd love to help with that, but you'll need to log in first. Please sign in and try again."
 
     messages.append(ai_response)
 
@@ -116,7 +131,7 @@ async def handle_chat_with_tools(patient_message: str, user_token: str | None = 
         if tool_name not in available_tools:
             logger.error(f"LLM requested unknown or unauthorized tool: {tool_name}")
             messages.append(ToolMessage(
-                content=f"Error: tool '{tool_name}' is not available. If this is book_appointment, the user may not be logged in.",
+                content=f"Error: tool '{tool_name}' is not available. The user may not be logged in.",
                 tool_call_id=tool_call["id"]
             ))
             continue
@@ -173,6 +188,23 @@ def build_fallback_reply(tool_results_raw: list) -> str:
                     parts.append(f"{result.doctor_name} has these slots open on {result.date}: {preview_text}.")
 
         elif tool_name == "book_appointment":
+            parts.append(result.message)
+
+        elif tool_name == "list_my_appointments":
+            if not result.success or result.count == 0:
+                parts.append(result.message or "You have no appointments.")
+            else:
+                lines = [
+                    f"[{a.appointment_id}] {a.doctor_name} on {a.slot_date} at {a.slot_time}"
+                    f"{' (cancelled)' if a.cancelled else ''}"
+                    for a in result.appointments
+                ]
+                parts.append(
+                    f"You have {result.count} appointment(s):\n" + "\n".join(lines) +
+                    "\n\nTo cancel one, just tell me the ID shown in brackets."
+                )
+
+        elif tool_name == "cancel_appointment":
             parts.append(result.message)
 
     return " ".join(parts)

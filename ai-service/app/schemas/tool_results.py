@@ -41,3 +41,26 @@ class BookAppointmentResult(BaseModel):
     success: bool
     appointment_id: Optional[str] = None
     message: str
+
+class AppointmentSummary(BaseModel):
+    """A single appointment, summarized for the LLM to reference."""
+    appointment_id: str
+    doctor_name: str
+    slot_date: str
+    slot_time: str
+    cancelled: bool
+    payment: bool
+
+
+class ListAppointmentsResult(BaseModel):
+    """Result of the list_my_appointments tool call."""
+    success: bool
+    count: int
+    appointments: List[AppointmentSummary]
+    message: Optional[str] = None
+
+
+class CancelAppointmentResult(BaseModel):
+    """Result of the cancel_appointment tool call."""
+    success: bool
+    message: str
