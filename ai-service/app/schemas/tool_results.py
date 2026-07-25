@@ -35,3 +35,9 @@ class CheckSlotsResult(BaseModel):
     date: str
     available_slots: List[str]
     message: Optional[str] = None
+
+class BookAppointmentResult(BaseModel):
+    """Result of the book_appointment tool call."""
+    success: bool
+    appointment_id: Optional[str] = None
+    message: str
