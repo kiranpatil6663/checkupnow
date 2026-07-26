@@ -1,40 +1,72 @@
+import re
 import httpx
 from langchain_core.tools import tool
 from app.core.config import settings
 from app.core.logging_config import logger
 from app.schemas.tool_results import DoctorResult, SearchDoctorsResult
 
-# Maps common patient phrasing to your actual DB specialty values
-# (from frontend/src/assets/assets.js specialityData / doctorModel speciality field)
+SPECIALTY_CANONICAL = [
+    "Dermatologist",
+    "Pediatricians",
+    "Gynecologist",
+    "Neurologist",
+    "Gastroenterologist",
+    "General physician",
+]
+
 SPECIALTY_ALIASES = {
     "skin doctor": "Dermatologist",
     "skin specialist": "Dermatologist",
+    "skin doctors": "Dermatologist",
+    "skin specialists": "Dermatologist",
     "dermatologist": "Dermatologist",
+    "dermatologists": "Dermatologist",
+    "dermatology": "Dermatologist",
     "child doctor": "Pediatricians",
+    "child doctors": "Pediatricians",
     "kids doctor": "Pediatricians",
     "pediatrician": "Pediatricians",
+    "pediatricians": "Pediatricians",
+    "paediatrician": "Pediatricians",
     "women's doctor": "Gynecologist",
     "gynecologist": "Gynecologist",
+    "gynecologists": "Gynecologist",
+    "gynaecologist": "Gynecologist",
     "brain doctor": "Neurologist",
     "neurologist": "Neurologist",
+    "neurologists": "Neurologist",
     "stomach doctor": "Gastroenterologist",
     "gastroenterologist": "Gastroenterologist",
+    "gastroenterologists": "Gastroenterologist",
     "general doctor": "General physician",
     "general physician": "General physician",
     "family doctor": "General physician",
+    "gp": "General physician",
 }
 
 
 def normalize_specialty(raw_specialty: str) -> str:
     """
-    Maps casual patient phrasing to an actual specialty value in the database.
-    Falls back to the original string (title-cased) if no alias matches,
-    so partial/unexpected input still attempts a DB match rather than failing silently.
+    Maps casual/plural/mis-cased patient phrasing to an actual specialty value
+    in the database.
     """
     if not raw_specialty:
         return ""
-    key = raw_specialty.strip().lower()
-    return SPECIALTY_ALIASES.get(key, raw_specialty.strip())
+
+    cleaned = raw_specialty.strip().lower()
+
+    if cleaned in SPECIALTY_ALIASES:
+        return SPECIALTY_ALIASES[cleaned]
+
+    singularized = re.sub(r"s$", "", cleaned)
+    if singularized in SPECIALTY_ALIASES:
+        return SPECIALTY_ALIASES[singularized]
+
+    for canonical in SPECIALTY_CANONICAL:
+        if cleaned == canonical.lower() or singularized == canonical.lower().rstrip("s"):
+            return canonical
+
+    return raw_specialty.strip()
 
 
 @tool
@@ -46,6 +78,7 @@ async def search_doctors(specialty: str = "", only_available: bool = True) -> Se
     Set only_available to False if the patient explicitly wants to see unavailable doctors too.
     """
     normalized_specialty = normalize_specialty(specialty)
+    logger.info(f"search_doctors: raw specialty='{specialty}' -> normalized='{normalized_specialty}'")
 
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:

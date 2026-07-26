@@ -1,5 +1,6 @@
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
+from typing import Literal
 from app.services.llm_service import parse_patient_intent, handle_chat_with_tools
 from app.core.logging_config import logger
 
@@ -10,9 +11,15 @@ class IntentRequest(BaseModel):
     message: str
 
 
+class HistoryMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    text: str
+
+
 class ChatRequest(BaseModel):
     message: str
-    token: str | None = None   # patient's real JWT, if logged in
+    token: str | None = None
+    history: list[HistoryMessage] = []   # last few messages, oldest first, NOT including the current message
 
 
 @router.post("/parse-intent")
@@ -34,7 +41,11 @@ async def chat(request: ChatRequest):
         raise HTTPException(status_code=400, detail="Message cannot be empty")
 
     try:
-        reply = await handle_chat_with_tools(request.message, user_token=request.token)
+        reply = await handle_chat_with_tools(
+            request.message,
+            user_token=request.token,
+            history=[h.model_dump() for h in request.history],
+        )
         return {"success": True, "reply": reply}
     except ValueError as e:
         logger.error(f"Chat endpoint error: {str(e)}")

@@ -1,5 +1,5 @@
 from langchain_groq import ChatGroq
-from langchain_core.messages import HumanMessage, ToolMessage, SystemMessage
+from langchain_core.messages import HumanMessage, AIMessage, ToolMessage, SystemMessage
 from groq import BadRequestError
 from app.core.config import settings
 from app.core.logging_config import logger
@@ -27,40 +27,32 @@ if settings.groq_api_key:
     structured_llm = llm.with_structured_output(PatientIntent)
 
 MAX_RETRIES = 2
+MAX_TOOL_LOOP_ITERATIONS = 4   # bounded multi-step reasoning per single user message
 
 PUBLIC_TOOLS = [search_doctors, check_slots]
 
 SYSTEM_PROMPT = (
     "You are a helpful healthcare appointment assistant for CheckUpNow.\n\n"
-    "Tool selection rules — follow these exactly:\n"
-    "- If the patient asks to 'book', 'schedule', 'confirm', or 'reserve' an appointment "
-    "and has given (or you already know) a specific doctor, date, and time, "
-    "call book_appointment directly. Do NOT call check_slots first if the patient has "
-    "already specified an exact date and time — only call check_slots if the date/time "
-    "is vague or you need to show options.\n"
-    "- If the patient is only asking what's available (e.g. 'what slots does X have', "
-    "'when is X free'), call check_slots, not book_appointment.\n"
-    "- If the patient wants to cancel an appointment but does not give you a specific "
-    "appointment_id, call list_my_appointments. In your reply, you MUST include the exact "
-    "appointment_id value for each appointment (shown in brackets, e.g. '[abc123] Dr. X on date at time') "
-    "so the patient can copy it back to you. Never omit the appointment_id from this list. "
-    "Do NOT call cancel_appointment yet in this case — wait for the patient to specify an ID.\n"
-    "- If the patient's message already includes or clearly references a specific appointment_id "
-    "(e.g. they quote an ID you previously showed them), call cancel_appointment directly with that ID. "
-    "Never invent or guess an appointment_id — only use one that was explicitly given to you.\n"
-    "- If the patient wants to reschedule (change the date/time of) an existing appointment, "
-    "and does not give you a specific appointment_id, call list_my_appointments first and show "
-    "IDs (same as for cancellation). Once you have a real appointment_id and a clear new date/time, "
-    "call reschedule_appointment. Never invent or guess the appointment_id.\n"
-    "- If the patient asks about their own appointments (e.g. 'what appointments do I have'), "
-    "call list_my_appointments.\n"
-    "- If book_appointment, list_my_appointments, or cancel_appointment is not available to you "
-    "as a tool, the patient is not logged in — tell them clearly they need to log in, and don't "
-    "attempt any workaround.\n\n"
-    "When listing available time slots, never list more than 5 individual times. "
-    "Instead, summarize (e.g. 'morning and evening slots are open') or show a few "
-    "examples and mention the total count. Keep replies concise and conversational, "
-    "not a raw data dump."
+    "You can reason across multiple steps: call a tool, look at its result, and call "
+    "another tool if needed, before giving your final answer. For example, if a patient "
+    "wants to cancel or reschedule an appointment and gives you enough detail to identify "
+    "which one (doctor name, date, time), call list_my_appointments first to find the real "
+    "appointment_id, then immediately call cancel_appointment or reschedule_appointment with "
+    "that ID in the same turn — you do not need to ask the patient to repeat the ID back to you "
+    "if you can already match it confidently from the list. Only ask the patient to clarify "
+    "if there are multiple appointments that could match and you cannot tell which one they mean.\n\n"
+    "Tool selection rules:\n"
+    "- 'book'/'schedule'/'confirm'/'reserve' with a specific doctor, date, and time -> call book_appointment directly.\n"
+    "- Vague availability questions (e.g. 'what slots does X have') -> call check_slots.\n"
+    "- Cancel or reschedule requests -> call list_my_appointments to find the appointment_id, "
+    "then call cancel_appointment or reschedule_appointment in the same turn if you can confidently "
+    "match the appointment. Never invent or guess an appointment_id.\n"
+    "- If a needed tool is not available to you, the patient is not logged in — tell them clearly "
+    "they need to log in, and don't attempt any workaround.\n\n"
+    "When listing available time slots, never list more than 5 individual times. Summarize instead "
+    "and mention the total count. When listing appointments for the patient to choose from, you MUST "
+    "include the exact appointment_id for each one (e.g. '[abc123] Dr. X on date at time') — never omit it.\n\n"
+    "Keep replies concise and conversational, not a raw data dump."
 )
 
 
@@ -84,10 +76,25 @@ async def parse_patient_intent(patient_message: str) -> PatientIntent:
     raise ValueError(f"Failed to parse patient intent after {MAX_RETRIES} attempts") from last_error
 
 
-async def handle_chat_with_tools(patient_message: str, user_token: str | None = None) -> str:
+def build_message_history(history: list[dict]) -> list:
+    """Converts frontend-supplied {role, text} history into LangChain message objects."""
+    converted = []
+    for entry in history:
+        if entry.get("role") == "user":
+            converted.append(HumanMessage(content=entry.get("text", "")))
+        elif entry.get("role") == "assistant":
+            converted.append(AIMessage(content=entry.get("text", "")))
+    return converted
+
+
+async def handle_chat_with_tools(patient_message: str, user_token: str | None = None, history: list[dict] | None = None) -> str:
     """
-    Stage 2 — lets the LLM decide whether to call a tool, executes it, and
-    returns a natural-language reply grounded in the real result.
+    Stage 3 — bounded multi-step agentic loop with conversation memory.
+
+    The model can call a tool, observe the result, and call another tool
+    (up to MAX_TOOL_LOOP_ITERATIONS times) before producing a final reply.
+    Prior conversation turns (supplied by the frontend) are included so the
+    model has context across messages, not just the current one.
     """
     if not llm:
         raise ValueError("GROQ API key is not configured. Set groq_api_key in the .env file before calling this endpoint.")
@@ -106,69 +113,70 @@ async def handle_chat_with_tools(patient_message: str, user_token: str | None = 
         available_tools["list_my_appointments"] = list_appointments
         available_tools["cancel_appointment"] = cancel_appointment
         available_tools["reschedule_appointment"] = reschedule_appointment
+
     tool_llm = llm.bind_tools(request_tools)
 
-    messages = [
-        SystemMessage(content=SYSTEM_PROMPT),
-        HumanMessage(content=patient_message),
-    ]
-
-    try:
-        ai_response = await tool_llm.ainvoke(messages)
-    except BadRequestError as e:
-        logger.warning(f"LLM attempted to call an unavailable tool (likely not logged in): {str(e)}")
-        return "I'd love to help with that, but you'll need to log in first. Please sign in and try again."
-
-    messages.append(ai_response)
-
-    if ai_response.tool_calls:
-        logger.info(f"LLM selected tool(s): {[tc['name'] for tc in ai_response.tool_calls]}")
-
-    if not ai_response.tool_calls:
-        logger.info("handle_chat_with_tools: no tool call made, direct response returned")
-        return ai_response.content
+    messages = [SystemMessage(content=SYSTEM_PROMPT)]
+    messages.extend(build_message_history(history or []))
+    messages.append(HumanMessage(content=patient_message))
 
     tool_results_raw = []
 
-    for tool_call in ai_response.tool_calls:
-        tool_name = tool_call["name"]
-        tool_args = tool_call["args"]
+    for iteration in range(1, MAX_TOOL_LOOP_ITERATIONS + 1):
+        try:
+            ai_response = await tool_llm.ainvoke(messages)
+        except BadRequestError as e:
+            logger.warning(f"LLM attempted to call an unavailable tool (likely not logged in): {str(e)}")
+            return "I'd love to help with that, but you'll need to log in first. Please sign in and try again."
 
-        if tool_name not in available_tools:
-            logger.error(f"LLM requested unknown or unauthorized tool: {tool_name}")
-            messages.append(ToolMessage(
-                content=f"Error: tool '{tool_name}' is not available. The user may not be logged in.",
-                tool_call_id=tool_call["id"]
-            ))
-            continue
+        messages.append(ai_response)
 
-        logger.info(f"Executing tool '{tool_name}' with args: {tool_args}")
-        tool_result = await available_tools[tool_name].ainvoke(tool_args)
-        tool_results_raw.append((tool_name, tool_result))
-        messages.append(ToolMessage(content=tool_result.model_dump_json(), tool_call_id=tool_call["id"]))
+        if not ai_response.tool_calls:
+            logger.info(f"handle_chat_with_tools: no further tool calls at iteration {iteration}, returning reply")
+            if ai_response.content:
+                return ai_response.content
+            logger.warning("handle_chat_with_tools: model returned empty final content, using fallback narration")
+            return build_fallback_reply(tool_results_raw)
 
-    try:
-        final_response = await tool_llm.ainvoke(messages)
-    except BadRequestError as e:
-        logger.warning(f"LLM attempted another invalid tool call on final turn: {str(e)}")
-        return build_fallback_reply(tool_results_raw)
+        logger.info(f"Iteration {iteration}: LLM selected tool(s): {[tc['name'] for tc in ai_response.tool_calls]}")
 
-    logger.info(f"handle_chat_with_tools: final content={final_response.content!r}")
+        for tool_call in ai_response.tool_calls:
+            tool_name = tool_call["name"]
+            tool_args = tool_call["args"]
 
-    if final_response.content:
-        return final_response.content
+            if tool_name not in available_tools:
+                logger.error(f"LLM requested unknown or unauthorized tool: {tool_name}")
+                messages.append(ToolMessage(
+                    content=f"Error: tool '{tool_name}' is not available. The user may not be logged in.",
+                    tool_call_id=tool_call["id"]
+                ))
+                continue
 
-    logger.warning("handle_chat_with_tools: model returned empty final content, using fallback narration")
-    return build_fallback_reply(tool_results_raw)
+            logger.info(f"Executing tool '{tool_name}' with args: {tool_args}")
+            tool_result = await available_tools[tool_name].ainvoke(tool_args)
+            tool_results_raw.append((tool_name, tool_result))
+            messages.append(ToolMessage(content=tool_result.model_dump_json(), tool_call_id=tool_call["id"]))
+
+    logger.warning(f"handle_chat_with_tools: hit max loop iterations ({MAX_TOOL_LOOP_ITERATIONS}) without a final reply")
+    return build_fallback_reply(tool_results_raw) or "I've gathered some information but need more detail to finish this request. Could you clarify?"
 
 
 def build_fallback_reply(tool_results_raw: list) -> str:
-    """Safety net for empty LLM narration turns (documented Groq quirk)."""
+    """
+    Safety net for empty LLM narration turns or exhausted loop iterations.
+    Uses only the MOST RECENT result per tool name, since earlier attempts
+    in a multi-step chain may have failed or used wrong arguments before
+    the model corrected itself.
+    """
     if not tool_results_raw:
         return "I wasn't able to find an answer to that. Could you rephrase your request?"
 
-    parts = []
+    latest_by_tool = {}
     for tool_name, result in tool_results_raw:
+        latest_by_tool[tool_name] = result
+
+    parts = []
+    for tool_name, result in latest_by_tool.items():
         if tool_name == "search_doctors":
             if not result.success or result.count == 0:
                 parts.append(result.message or "No doctors found matching that.")
@@ -188,7 +196,7 @@ def build_fallback_reply(tool_results_raw: list) -> str:
                 if total > 5:
                     parts.append(
                         f"{result.doctor_name} has {total} slots open on {result.date}. "
-                        f"Some options: {preview_text}, and {total - 5} more. Let me know a time range and I can narrow it down."
+                        f"Some options: {preview_text}, and {total - 5} more."
                     )
                 else:
                     parts.append(f"{result.doctor_name} has these slots open on {result.date}: {preview_text}.")
@@ -205,10 +213,7 @@ def build_fallback_reply(tool_results_raw: list) -> str:
                     f"{' (cancelled)' if a.cancelled else ''}"
                     for a in result.appointments
                 ]
-                parts.append(
-                    f"You have {result.count} appointment(s):\n" + "\n".join(lines) +
-                    "\n\nTo cancel one, just tell me the ID shown in brackets."
-                )
+                parts.append(f"You have {result.count} appointment(s):\n" + "\n".join(lines))
 
         elif tool_name == "cancel_appointment":
             parts.append(result.message)
