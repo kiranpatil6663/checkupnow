@@ -64,3 +64,8 @@ class CancelAppointmentResult(BaseModel):
     """Result of the cancel_appointment tool call."""
     success: bool
     message: str
+
+class RescheduleAppointmentResult(BaseModel):
+    """Result of the reschedule_appointment tool call."""
+    success: bool
+    message: str

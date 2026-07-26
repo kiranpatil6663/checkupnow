@@ -11,6 +11,7 @@ from app.tools.appointment_tools import (
     make_book_appointment_tool,
     make_list_appointments_tool,
     make_cancel_appointment_tool,
+    make_reschedule_appointment_tool,
 )
 
 
@@ -47,6 +48,10 @@ SYSTEM_PROMPT = (
     "- If the patient's message already includes or clearly references a specific appointment_id "
     "(e.g. they quote an ID you previously showed them), call cancel_appointment directly with that ID. "
     "Never invent or guess an appointment_id — only use one that was explicitly given to you.\n"
+    "- If the patient wants to reschedule (change the date/time of) an existing appointment, "
+    "and does not give you a specific appointment_id, call list_my_appointments first and show "
+    "IDs (same as for cancellation). Once you have a real appointment_id and a clear new date/time, "
+    "call reschedule_appointment. Never invent or guess the appointment_id.\n"
     "- If the patient asks about their own appointments (e.g. 'what appointments do I have'), "
     "call list_my_appointments.\n"
     "- If book_appointment, list_my_appointments, or cancel_appointment is not available to you "
@@ -94,12 +99,13 @@ async def handle_chat_with_tools(patient_message: str, user_token: str | None = 
         book_appointment = make_book_appointment_tool(user_token)
         list_appointments = make_list_appointments_tool(user_token)
         cancel_appointment = make_cancel_appointment_tool(user_token)
+        reschedule_appointment = make_reschedule_appointment_tool(user_token)
 
-        request_tools.extend([book_appointment, list_appointments, cancel_appointment])
+        request_tools.extend([book_appointment, list_appointments, cancel_appointment, reschedule_appointment])
         available_tools["book_appointment"] = book_appointment
         available_tools["list_my_appointments"] = list_appointments
         available_tools["cancel_appointment"] = cancel_appointment
-
+        available_tools["reschedule_appointment"] = reschedule_appointment
     tool_llm = llm.bind_tools(request_tools)
 
     messages = [
@@ -205,6 +211,9 @@ def build_fallback_reply(tool_results_raw: list) -> str:
                 )
 
         elif tool_name == "cancel_appointment":
+            parts.append(result.message)
+
+        elif tool_name == "reschedule_appointment":
             parts.append(result.message)
 
     return " ".join(parts)
