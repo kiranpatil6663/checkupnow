@@ -5,6 +5,7 @@ from app.core.config import settings
 from app.core.logging_config import logger
 from app.prompts.intent_parser_v1 import INTENT_PARSER_PROMPT_V1
 from app.schemas.intent import PatientIntent
+from app.guardrails.medical_scope import is_medical_advice_request, MEDICAL_SCOPE_REFUSAL
 from app.tools.doctor_tools import search_doctors
 from app.tools.slot_tools import check_slots
 from app.tools.appointment_tools import (
@@ -33,6 +34,9 @@ PUBLIC_TOOLS = [search_doctors, check_slots]
 
 SYSTEM_PROMPT = (
     "You are a helpful healthcare appointment assistant for CheckUpNow.\n\n"
+    "You must never give medical advice, diagnoses, medication recommendations, or "
+    "interpret symptoms. If a patient describes symptoms or asks something clinical, "
+    "redirect them to book an appointment with a real doctor instead of answering directly.\n\n"
     "You can reason across multiple steps: call a tool, look at its result, and call "
     "another tool if needed, before giving your final answer. For example, if a patient "
     "wants to cancel or reschedule an appointment and gives you enough detail to identify "
@@ -98,6 +102,10 @@ async def handle_chat_with_tools(patient_message: str, user_token: str | None = 
     """
     if not llm:
         raise ValueError("GROQ API key is not configured. Set groq_api_key in the .env file before calling this endpoint.")
+
+    if is_medical_advice_request(patient_message):
+        logger.warning(f"Medical scope guardrail triggered for message: {patient_message!r}")
+        return MEDICAL_SCOPE_REFUSAL
 
     request_tools = list(PUBLIC_TOOLS)
     available_tools = {t.name: t for t in PUBLIC_TOOLS}
