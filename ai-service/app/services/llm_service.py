@@ -91,9 +91,19 @@ def build_message_history(history: list[dict]) -> list:
     return converted
 
 
-async def handle_chat_with_tools(patient_message: str, user_token: str | None = None, history: list[dict] | None = None) -> str:
+async def handle_chat_with_tools(
+    patient_message: str,
+    user_token: str | None = None,
+    history: list[dict] | None = None,
+    tool_call_tracker: list | None = None,
+) -> str:
     """
     Stage 3 — bounded multi-step agentic loop with conversation memory.
+
+    tool_call_tracker, if provided (a list), will be appended with the name
+    of every tool actually executed during this call — used by the eval
+    suite to assert correct tool selection, without changing the function's
+    public return type for callers that don't need it (e.g. the router).
 
     The model can call a tool, observe the result, and call another tool
     (up to MAX_TOOL_LOOP_ITERATIONS times) before producing a final reply.
@@ -163,6 +173,10 @@ async def handle_chat_with_tools(patient_message: str, user_token: str | None = 
             logger.info(f"Executing tool '{tool_name}' with args: {tool_args}")
             tool_result = await available_tools[tool_name].ainvoke(tool_args)
             tool_results_raw.append((tool_name, tool_result))
+
+            if tool_call_tracker is not None:
+                tool_call_tracker.append(tool_name)
+
             messages.append(ToolMessage(content=tool_result.model_dump_json(), tool_call_id=tool_call["id"]))
 
     logger.warning(f"handle_chat_with_tools: hit max loop iterations ({MAX_TOOL_LOOP_ITERATIONS}) without a final reply")
