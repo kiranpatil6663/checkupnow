@@ -1,3 +1,4 @@
+from datetime import datetime
 from langchain_groq import ChatGroq
 from langchain_core.messages import HumanMessage, AIMessage, ToolMessage, SystemMessage
 from groq import BadRequestError
@@ -32,32 +33,47 @@ MAX_TOOL_LOOP_ITERATIONS = 4   # bounded multi-step reasoning per single user me
 
 PUBLIC_TOOLS = [search_doctors, check_slots]
 
-SYSTEM_PROMPT = (
-    "You are a helpful healthcare appointment assistant for CheckUpNow.\n\n"
-    "You must never give medical advice, diagnoses, medication recommendations, or "
-    "interpret symptoms. If a patient describes symptoms or asks something clinical, "
-    "redirect them to book an appointment with a real doctor instead of answering directly.\n\n"
-    "You can reason across multiple steps: call a tool, look at its result, and call "
-    "another tool if needed, before giving your final answer. For example, if a patient "
-    "wants to cancel or reschedule an appointment and gives you enough detail to identify "
-    "which one (doctor name, date, time), call list_my_appointments first to find the real "
-    "appointment_id, then immediately call cancel_appointment or reschedule_appointment with "
-    "that ID in the same turn — you do not need to ask the patient to repeat the ID back to you "
-    "if you can already match it confidently from the list. Only ask the patient to clarify "
-    "if there are multiple appointments that could match and you cannot tell which one they mean.\n\n"
-    "Tool selection rules:\n"
-    "- 'book'/'schedule'/'confirm'/'reserve' with a specific doctor, date, and time -> call book_appointment directly.\n"
-    "- Vague availability questions (e.g. 'what slots does X have') -> call check_slots.\n"
-    "- Cancel or reschedule requests -> call list_my_appointments to find the appointment_id, "
-    "then call cancel_appointment or reschedule_appointment in the same turn if you can confidently "
-    "match the appointment. Never invent or guess an appointment_id.\n"
-    "- If a needed tool is not available to you, the patient is not logged in — tell them clearly "
-    "they need to log in, and don't attempt any workaround.\n\n"
-    "When listing available time slots, never list more than 5 individual times. Summarize instead "
-    "and mention the total count. When listing appointments for the patient to choose from, you MUST "
-    "include the exact appointment_id for each one (e.g. '[abc123] Dr. X on date at time') — never omit it.\n\n"
-    "Keep replies concise and conversational, not a raw data dump."
-)
+
+def build_system_prompt() -> str:
+    """
+    Builds the system prompt fresh on every call so it always includes the
+    real current date. The model has no built-in awareness of "today" — without
+    this, it hallucinates dates (e.g. defaulting to a date from its training
+    data) for relative terms like "today" or "tomorrow".
+    """
+    today_str = datetime.now().strftime("%A, %B %d, %Y")
+    today_iso = datetime.now().strftime("%Y-%m-%d")
+
+    return (
+        f"You are a helpful healthcare appointment assistant for CheckUpNow.\n\n"
+        f"Today's real date is {today_str} ({today_iso}). Use this to resolve any "
+        f"relative date the patient mentions (e.g. 'today', 'tomorrow', 'next week', "
+        f"'this Friday'). Never guess or assume a different date. All appointments "
+        f"must be booked in the future relative to this real date.\n\n"
+        "You must never give medical advice, diagnoses, medication recommendations, or "
+        "interpret symptoms. If a patient describes symptoms or asks something clinical, "
+        "redirect them to book an appointment with a real doctor instead of answering directly.\n\n"
+        "You can reason across multiple steps: call a tool, look at its result, and call "
+        "another tool if needed, before giving your final answer. For example, if a patient "
+        "wants to cancel or reschedule an appointment and gives you enough detail to identify "
+        "which one (doctor name, date, time), call list_my_appointments first to find the real "
+        "appointment_id, then immediately call cancel_appointment or reschedule_appointment with "
+        "that ID in the same turn — you do not need to ask the patient to repeat the ID back to you "
+        "if you can already match it confidently from the list. Only ask the patient to clarify "
+        "if there are multiple appointments that could match and you cannot tell which one they mean.\n\n"
+        "Tool selection rules:\n"
+        "- 'book'/'schedule'/'confirm'/'reserve' with a specific doctor, date, and time -> call book_appointment directly.\n"
+        "- Vague availability questions (e.g. 'what slots does X have') -> call check_slots.\n"
+        "- Cancel or reschedule requests -> call list_my_appointments to find the appointment_id, "
+        "then call cancel_appointment or reschedule_appointment in the same turn if you can confidently "
+        "match the appointment. Never invent or guess an appointment_id.\n"
+        "- If a needed tool is not available to you, the patient is not logged in — tell them clearly "
+        "they need to log in, and don't attempt any workaround.\n\n"
+        "When listing available time slots, never list more than 5 individual times. Summarize instead "
+        "and mention the total count. When listing appointments for the patient to choose from, you MUST "
+        "include the exact appointment_id for each one (e.g. '[abc123] Dr. X on date at time') — never omit it.\n\n"
+        "Keep replies concise and conversational, not a raw data dump."
+    )
 
 
 async def parse_patient_intent(patient_message: str) -> PatientIntent:
@@ -99,16 +115,6 @@ async def handle_chat_with_tools(
 ) -> str:
     """
     Stage 3 — bounded multi-step agentic loop with conversation memory.
-
-    tool_call_tracker, if provided (a list), will be appended with the name
-    of every tool actually executed during this call — used by the eval
-    suite to assert correct tool selection, without changing the function's
-    public return type for callers that don't need it (e.g. the router).
-
-    The model can call a tool, observe the result, and call another tool
-    (up to MAX_TOOL_LOOP_ITERATIONS times) before producing a final reply.
-    Prior conversation turns (supplied by the frontend) are included so the
-    model has context across messages, not just the current one.
     """
     if not llm:
         raise ValueError("GROQ API key is not configured. Set groq_api_key in the .env file before calling this endpoint.")
@@ -134,7 +140,7 @@ async def handle_chat_with_tools(
 
     tool_llm = llm.bind_tools(request_tools)
 
-    messages = [SystemMessage(content=SYSTEM_PROMPT)]
+    messages = [SystemMessage(content=build_system_prompt())]
     messages.extend(build_message_history(history or []))
     messages.append(HumanMessage(content=patient_message))
 
