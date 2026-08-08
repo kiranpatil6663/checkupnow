@@ -12,6 +12,7 @@ import MyProfile from './Pages/MyProfile'
 import MyAppointment from './Pages/MyAppointment'
 import { ToastContainer, toast } from 'react-toastify';
 import 'react-toastify/dist/ReactToastify.css'
+import AIChat from './components/AIChat'
 
 
 function App() {
@@ -20,6 +21,7 @@ function App() {
     <div > 
       <ToastContainer/>
     <Navbar/>
+    <AIChat />
    
       <Routes>
         <Route  path="/" element={<Home/>}></Route>
